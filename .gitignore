@@ -1,0 +1,7 @@
+# Local deploy config: contains the Telegram token, pairing code and ntfy topic
+samconfig.toml
+# Your personal alarm list
+alarme.csv
+.aws-sam/
+__pycache__/
+.env

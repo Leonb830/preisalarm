@@ -1,0 +1,151 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Preisalarm fuer Aktien und Krypto (jede Minute, rund um die Uhr)
+  + Fehler-Alarm: schlaegt die Funktion 5 Minuten am Stueck fehl
+  (z.B. S3 nicht erreichbar, Absturz, Timeout), kommt eine Push-Nachricht.
+
+Parameters:
+  NtfyTopic:
+    Type: String
+    Description: Eigener, schwer erratbarer ntfy-Topic-Name
+  TelegramToken:
+    Type: String
+    NoEcho: true
+    Default: ""
+    Description: Bot-Token von @BotFather (leer = Telegram aus, Meldungen ueber ntfy)
+  TelegramCode:
+    Type: String
+    NoEcho: true
+    Default: ""
+    Description: Einladungscode zum Koppeln eines Chats (/start CODE)
+  FehlerMinuten:
+    Type: Number
+    Default: 5
+    Description: Nach so vielen Minuten mit Fehlern am Stueck kommt der Fehler-Alarm
+
+Resources:
+  # ---------- Speicher ----------
+  AlarmBucket:
+    Type: AWS::S3::Bucket
+
+  # ---------- Preisalarm ----------
+  PreisalarmFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: lambda_function.lambda_handler
+      Runtime: python3.12
+      CodeUri: .
+      Timeout: 30
+      MemorySize: 256
+      Environment:
+        Variables:
+          BUCKET: !Ref AlarmBucket
+          NTFY_TOPIC: !Ref NtfyTopic
+          TELEGRAM_TOKEN: !Ref TelegramToken
+          BOT_URL: !GetAtt BotFunctionUrl.FunctionUrl   # wird automatisch bei Telegram eingetragen
+      Policies:
+        - S3CrudPolicy:
+            BucketName: !Ref AlarmBucket
+      Events:
+        JedeMinute:
+          Type: ScheduleV2
+          Properties:
+            ScheduleExpression: "cron(* * * * ? *)"   # jede Minute, rund um die Uhr (fuer Krypto)
+            ScheduleExpressionTimezone: Europe/Berlin
+            RetryPolicy:
+              MaximumRetryAttempts: 0   # naechste Minute kommt sowieso
+
+  # ---------- Fehler-Ueberwachung ----------
+  # CloudWatch zaehlt jeden fehlgeschlagenen Lauf (Exception, S3-Fehler, Timeout).
+  FehlerAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-preisalarm-fehler"
+      AlarmDescription: Preisalarm-Funktion schlaegt seit mehreren Minuten fehl
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref PreisalarmFunction
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: !Ref FehlerMinuten
+      DatapointsToAlarm: !Ref FehlerMinuten
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching   # nachts/am Wochenende laeuft nichts -> kein Alarm
+      AlarmActions: [!Ref FehlerTopic]
+      OKActions: [!Ref FehlerTopic]    # Entwarnung, wenn es wieder laeuft
+
+  FehlerTopic:
+    Type: AWS::SNS::Topic
+
+  # Kleine Zweitfunktion: leitet den CloudWatch-Alarm weiter (Telegram,
+  # Rueckfall ntfy). Faellt S3 aus, geht die Meldung trotzdem ueber ntfy raus.
+  FehlerMelderFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: fehler_melder.handler
+      Runtime: python3.12
+      CodeUri: .
+      Timeout: 30
+      MemorySize: 128
+      Environment:
+        Variables:
+          BUCKET: !Ref AlarmBucket
+          NTFY_TOPIC: !Ref NtfyTopic
+          TELEGRAM_TOKEN: !Ref TelegramToken
+      Policies:
+        - S3ReadPolicy:
+            BucketName: !Ref AlarmBucket
+      Events:
+        VonSns:
+          Type: SNS
+          Properties:
+            Topic: !Ref FehlerTopic
+
+  # ---------- Telegram-Bot ----------
+  # Telegram ruft diese Adresse bei jeder Nachricht auf ("Bitcoin unter 42000",
+  # /liste ...). Die Funktion aendert alarme.csv im Bucket und antwortet.
+  # Oeffentlich erreichbar, aber: ohne Telegrams geheimen Header -> 403,
+  # und nur gekoppelte Chats (/start CODE) duerfen etwas.
+  BotFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: bot.lambda_handler
+      Runtime: python3.12
+      CodeUri: .
+      Timeout: 25
+      MemorySize: 256
+      Environment:
+        Variables:
+          BUCKET: !Ref AlarmBucket
+          TELEGRAM_TOKEN: !Ref TelegramToken
+          TELEGRAM_CODE: !Ref TelegramCode
+      Policies:
+        - S3CrudPolicy:
+            BucketName: !Ref AlarmBucket
+      FunctionUrlConfig:
+        AuthType: NONE
+
+  # Oeffentliche Function URLs brauchen (seit Okt. 2025) zusaetzlich diese Erlaubnis,
+  # sonst antwortet AWS mit 403, bevor die Funktion ueberhaupt laeuft.
+  BotUrlAufrufErlaubnis:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref BotFunction
+      Action: lambda:InvokeFunction
+      Principal: "*"
+      InvokedViaFunctionUrl: true
+
+Outputs:
+  Bucket:
+    Description: Hier alarme.csv hochladen
+    Value: !Ref AlarmBucket
+  BotUrl:
+    Description: Adresse des Telegram-Bots (wird automatisch als Webhook eingetragen)
+    Value: !GetAtt BotFunctionUrl.FunctionUrl
+  FehlerAlarmName:
+    Description: CloudWatch-Alarm fuer Ausfaelle der Funktion
+    Value: !Ref FehlerAlarm

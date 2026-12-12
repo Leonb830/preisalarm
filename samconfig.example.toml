@@ -1,0 +1,15 @@
+# Copy to samconfig.toml and fill in your own values.
+# samconfig.toml is git-ignored: never commit real tokens.
+version = 0.1
+
+[default.deploy.parameters]
+stack_name = "preisalarm"
+resolve_s3 = true
+s3_prefix = "preisalarm"
+region = "eu-central-1"
+confirm_changeset = true
+capabilities = "CAPABILITY_IAM"
+parameter_overrides = "NtfyTopic=\"CHANGE-ME-long-random-topic\" FehlerMinuten=\"5\" TelegramToken=\"CHANGE-ME-token-from-BotFather\" TelegramCode=\"CHANGE-ME-pairing-code\""
+
+[default.global.parameters]
+region = "eu-central-1"
